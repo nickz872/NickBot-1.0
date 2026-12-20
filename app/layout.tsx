@@ -9,7 +9,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "NickBot 1.0",
-  description: "NickBot 1.0 conversational interface — Milestone 1 UI preview.",
+  description: "NickBot 1.0 conversational interface with email sign-in.",
 };
 
 export const viewport: Viewport = {

@@ -1,5 +1,5 @@
-import { NickBotShell } from "@/components/NickBotShell";
+import { redirect } from "next/navigation";
 
 export default function Home() {
-  return <NickBotShell />;
+  redirect("/app");
 }

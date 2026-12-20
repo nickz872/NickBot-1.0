@@ -3,12 +3,20 @@ import type { Tier } from "./types";
 
 interface InputDockProps {
   tier: Tier;
+  dailyMessagesUsed: number | null;
   onSend: (message: string) => void;
   notice: string | null;
 }
 
-export function InputDock({ tier, onSend, notice }: InputDockProps) {
+export function InputDock({ tier, dailyMessagesUsed, onSend, notice }: InputDockProps) {
   const [draft, setDraft] = useState("");
+  const remaining = dailyMessagesUsed === null ? null : Math.max(0, Math.min(15, 15 - dailyMessagesUsed));
+  const quotaLabel = tier === "pro"
+    ? "Unlimited messages · Pro Plan"
+    : remaining === null
+      ? "Quota unavailable · Free Plan"
+      : `${remaining} / 15 daily messages remaining · Free Plan`;
+  const quotaPercent = tier === "pro" ? 100 : remaining === null ? 0 : (remaining / 15) * 100;
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -39,8 +47,8 @@ export function InputDock({ tier, onSend, notice }: InputDockProps) {
           </button>
         </form>
         <div className="nb-quota" aria-live="polite">
-          <span className="nb-quota-track" aria-hidden="true"><span /></span>
-          <span>{tier === "free" ? "15 / 15 daily messages remaining · Free Plan" : "Unlimited fair-use · Pro Plan"}</span>
+          <span className="nb-quota-track" aria-hidden="true"><span style={{ width: `${quotaPercent}%` }} /></span>
+          <span>{quotaLabel}</span>
         </div>
       </div>
     </footer>
