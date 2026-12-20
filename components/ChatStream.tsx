@@ -5,9 +5,10 @@ import type { ChatMessage, Tier } from "./types";
 interface ChatStreamProps {
   tier: Tier;
   messages: ChatMessage[];
+  thinking?: boolean;
 }
 
-export function ChatStream({ tier, messages }: ChatStreamProps) {
+export function ChatStream({ tier, messages, thinking = false }: ChatStreamProps) {
   const viewport = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -19,7 +20,7 @@ export function ChatStream({ tier, messages }: ChatStreamProps) {
   return (
     <main className="nb-chat-viewport" ref={viewport} aria-label="Conversation">
       <div className="nb-chat-width">
-        <AmbientOrb tier={tier} />
+        <AmbientOrb tier={tier} state={thinking ? "thinking" : "idle"} />
         <div role="log" aria-label="Chat messages" aria-live="polite" className="nb-messages">
           {messages.map((message) => (
             <article key={message.id} className={`nb-message nb-message-${message.role}`}>

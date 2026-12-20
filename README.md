@@ -1,6 +1,6 @@
 # NickBot 1.0 — Milestones 1 and 2
 
-Next.js App Router, Tailwind CSS and TypeScript. Milestone 2 preserves the Milestone 1 chat UI and adds email magic-link authentication and read-only server-side entitlements. Live model calls and billing are not implemented.
+Next.js App Router, Tailwind CSS and TypeScript. Milestone 2 preserves the Milestone 1 chat UI and adds email magic-link authentication and read-only server-side entitlements. Milestone 4 adds a non-streaming inference endpoint; billing remains unimplemented.
 
 ## Local setup
 
@@ -44,3 +44,14 @@ The schema migration does not implement consumption, quota reset scheduling, pay
 Milestone 1's dependency installation was blocked by the npm registry, so its compile/build and browser tests remain pending. Milestone 2 must also pass typecheck, build, and the live authentication/RLS acceptance tests before being marked verified.
 
 Current Milestone 2 verification attempt: npm installation returned HTTP 403, `npx tsc --noEmit` could not obtain TypeScript, and `npm run build` could not find Next.js. A dependency lockfile could not be generated. Static inspection passed for the migration's client privileges, ownership policy, unchanged Milestone 1 CSS/components, environment template, and absence of Stripe/LLM SDKs or calls. No live Supabase project was modified or tested.
+
+
+## Milestone 4 — conversational engine
+
+`POST /api/chat` accepts a message (maximum 4,000 characters), an optional session ID, and optional bounded history for Free users. It authenticates via Supabase, checks the existing service-role-only quota RPC, and then generates a single JSON reply. Pro history is loaded and persisted through the authenticated user's RLS-scoped client; Free history stays in the current browser session.
+
+Environment variables: `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` (public publishable/anon key), `SUPABASE_SERVICE_ROLE_KEY` (server only), `AI_PROVIDER=anthropic`, `ANTHROPIC_API_KEY` (server only), and `ANTHROPIC_MODEL`. Sonnet 3.5 was retired; the contract's legacy alias is mapped to `claude-sonnet-4-6`. Use an active available model explicitly. Development without an Anthropic key uses a labeled mock; explicit `AI_PROVIDER=mock` is supported only in development, tests, and Vercel preview. Production requires real provider configuration.
+
+The live database additionally has an optional conversation_id column on messages; this milestone uses the existing session_id without changing any migration or schema. No Stripe or streaming features are introduced. User-turn tokens_used is zero because the API's aggregate input usage cannot be attributed to just that turn; assistant-turn tokens_used is the reported output usage. A provider failure after atomic consumption still uses the Free quota; no non-atomic refund is attempted.
+
+Verification: use a dedicated test account, verify unauthenticated 401, invalid input 400, all fifteen permitted Free sends and 429 on the sixteenth, Pro response and two persisted messages, no Free persistence, and failure handling with missing keys. Do not consume a real user's quota merely to test. Run `npx tsc --noEmit` and `npm run build`.

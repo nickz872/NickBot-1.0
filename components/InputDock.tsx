@@ -4,11 +4,12 @@ import type { Tier } from "./types";
 interface InputDockProps {
   tier: Tier;
   dailyMessagesUsed: number | null;
-  onSend: (message: string) => void;
+  onSend: (message: string) => Promise<boolean>;
+  busy: boolean;
   notice: string | null;
 }
 
-export function InputDock({ tier, dailyMessagesUsed, onSend, notice }: InputDockProps) {
+export function InputDock({ tier, dailyMessagesUsed, onSend, busy, notice }: InputDockProps) {
   const [draft, setDraft] = useState("");
   const remaining = dailyMessagesUsed === null ? null : Math.max(0, Math.min(15, 15 - dailyMessagesUsed));
   const quotaLabel = tier === "pro"
@@ -18,12 +19,11 @@ export function InputDock({ tier, dailyMessagesUsed, onSend, notice }: InputDock
       : `${remaining} / 15 daily messages remaining · Free Plan`;
   const quotaPercent = tier === "pro" ? 100 : remaining === null ? 0 : (remaining / 15) * 100;
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const message = draft.trim();
-    if (!message) return;
-    onSend(message);
-    setDraft("");
+    if (!message || busy) return;
+    if (await onSend(message)) setDraft("");
   }
 
   return (
@@ -37,13 +37,15 @@ export function InputDock({ tier, dailyMessagesUsed, onSend, notice }: InputDock
             name="message"
             type="text"
             autoComplete="off"
+            maxLength={4000}
+            disabled={busy}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             placeholder="Message NickBot…"
             className="nb-message-input"
           />
-          <button type="submit" className="nb-btn-metallic nb-send" disabled={!draft.trim()}>
-            Send <span aria-hidden="true">↑</span>
+          <button type="submit" className="nb-btn-metallic nb-send" disabled={busy || !draft.trim()}>
+            {busy ? "Wait…" : "Send"} <span aria-hidden="true">↑</span>
           </button>
         </form>
         <div className="nb-quota" aria-live="polite">
