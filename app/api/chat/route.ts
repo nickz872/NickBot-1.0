@@ -102,6 +102,8 @@ export async function POST(request: NextRequest) {
     return json({ error: "limit_reached", message: "Daily free limit reached.", reset_at: quota.reset_at }, 429);
   }
 
+  const maxTokens = quota.max_tokens;
+
   // RPC returns reset time for denied requests only. Re-read the reset time
   // for successful Free calls; never guess whether the window just reset.
   let resetAt: string | null = null;
@@ -152,7 +154,7 @@ export async function POST(request: NextRequest) {
                 : []);
           }
 
-          const result = await streamReply({ message, maxTokens: quota.max_tokens, history }, signal,
+          const result = await streamReply({ message, maxTokens, history }, signal,
             (text) => send({ type: "delta", text }));
           if (signal.aborted) return;
 
