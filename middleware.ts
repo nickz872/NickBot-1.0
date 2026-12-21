@@ -1,6 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { getSupabaseConfig } from "@/lib/supabase/config";
+import { getSupabaseAuthCookieOptions, isSecureCookieContext } from "@/lib/supabase/cookie-options";
 
 export async function middleware(request: NextRequest) {
   const isChat = request.nextUrl.pathname === "/app" || request.nextUrl.pathname.startsWith("/app/");
@@ -20,6 +21,9 @@ export async function middleware(request: NextRequest) {
   if (!config) return finish(isChat ? "/login" : undefined);
 
   const supabase = createServerClient(config.url, config.key, {
+    cookieOptions: getSupabaseAuthCookieOptions(
+      isSecureCookieContext(request.headers, request.nextUrl.protocol),
+    ),
     cookies: {
       getAll() {
         return request.cookies.getAll();

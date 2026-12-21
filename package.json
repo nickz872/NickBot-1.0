@@ -2,11 +2,16 @@
   "name": "nickbot-1.0",
   "version": "1.0.0",
   "private": true,
+  "packageManager": "npm@10.9.9",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:auth": "node --experimental-strip-types --test tests/auth-cookie-options.test.mts"
   },
   "dependencies": {
     "@fontsource/space-grotesk": "^5.0.0",
