@@ -1,7 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { consumeDailyQuota as checkAndConsumeQuota, getUserProfile } from "@/lib/backend/entitlements";
-import { assertProviderConfigured, generateReply, type HistoryTurn } from "@/lib/ai/provider";
+import { assertProviderConfigured, streamReply, type HistoryTurn } from "@/lib/ai/provider";
+
+import { encodeSSE } from "@/lib/streaming/sse";
+import type { ChatEvent, ChatQuota } from "@/lib/streaming/chat";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -86,6 +89,8 @@ export async function POST(request: NextRequest) {
     return json({ error: "subscription_inactive", message: "Your Pro subscription is inactive." }, 403);
   }
 
+  if (request.signal.aborted) return json({ error: "aborted" }, 499);
+  // Only this POST consumes quota, exactly once. The streaming body never calls the RPC.
   const decision = await checkAndConsumeQuota(user.id);
   if (!decision.ok) {
     if (decision.reason === "unauthenticated") return json({ error: "unauthorized" }, 401);
@@ -110,47 +115,88 @@ export async function POST(request: NextRequest) {
       // Quota is already authoritative; an unavailable reset timestamp is null.
     }
   }
-  const quotaPayload = { tier: quota.tier, remaining: quota.remaining, reset_at: resetAt };
+  const quotaPayload: ChatQuota = { tier: quota.tier, remaining: quota.remaining, reset_at: resetAt };
 
-  try {
-    let history: HistoryTurn[] = validHistory(payload.history) ? payload.history : [];
-    if (quota.tier === "pro") {
-      // Never trust a client-supplied Pro history or read another user's session.
-      const { data, error } = await supabase.from("messages")
-        .select("role,content").eq("user_id", user.id).eq("session_id", sessionId)
-        .order("created_at", { ascending: false }).limit(MAX_HISTORY_TURNS);
-      if (error) return json({ error: "history_unavailable", message: "Unable to load your conversation.", quota: quotaPayload }, 503);
-      history = (data ?? []).reverse().flatMap((row) =>
-        (row.role === "user" || row.role === "assistant") && typeof row.content === "string"
-          ? [{ role: row.role as HistoryTurn["role"], content: row.content.slice(0, MAX_MESSAGE_LENGTH) }]
-          : []);
-    }
+  // The client uses a single fetch (not EventSource), so a disconnected stream
+  // cannot automatically reconnect/replay this quota-consuming POST.
+  const downstream = new AbortController();
+  const signal = AbortSignal.any([request.signal, downstream.signal]);
+  if (signal.aborted) return json({ error: "aborted", quota: quotaPayload }, 499);
 
-    const result = await generateReply({ message, maxTokens: quota.max_tokens, history });
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const send = (event: ChatEvent) => {
+        if (!signal.aborted) controller.enqueue(encodeSSE(event.type, event));
+      };
 
-    if (quota.tier === "pro") {
-      const now = Date.now();
-      // One multi-row INSERT is atomic. RLS and the existing Pro trigger remain
-      // in effect because the request uses the authenticated user's client.
-      // Input usage is not per-message in Anthropic; store 0 for the user turn.
-      const { error } = await supabase.from("messages").insert([
-        { user_id: user.id, session_id: sessionId, role: "user", content: message, tokens_used: 0, created_at: new Date(now - 1).toISOString() },
-        { user_id: user.id, session_id: sessionId, role: "assistant", content: result.reply, tokens_used: result.tokensUsed, created_at: new Date(now).toISOString() },
-      ]);
-      if (error) return json({ error: "persistence_failed", message: "Unable to save your Pro conversation.", quota: quotaPayload }, 503);
-    }
+      async function run() {
+        try {
+          // Send authoritative quota before any provider call or history read.
+          send({ type: "quota", quota: quotaPayload, session_id: sessionId, model: "nickbot-1.0-seed" });
+          if (signal.aborted) return;
 
-    return json({
-      model: "nickbot-1.0-seed",
-      reply: result.reply,
-      state: "complete",
-      latency_ms: result.latencyMs,
-      session_id: sessionId,
-      quota: quotaPayload,
-    });
-  } catch {
-    // Never leak provider errors, credentials or message content to logs/clients.
-    // Quota was already atomically consumed; do not undo it with a non-atomic refund.
-    return json({ error: "generation_failed", message: "NickBot could not generate a reply. Please try again.", quota: quotaPayload }, 502);
-  }
+          let history: HistoryTurn[] = validHistory(payload.history) ? payload.history : [];
+          if (quota.tier === "pro") {
+            // Preserve the existing RLS-scoped Pro history and never trust client history.
+            const { data, error } = await supabase!.from("messages")
+              .select("role,content").eq("user_id", user!.id).eq("session_id", sessionId)
+              .order("created_at", { ascending: false }).limit(MAX_HISTORY_TURNS);
+            if (signal.aborted) return;
+            if (error) {
+              send({ type: "error", error: "history_unavailable", message: "Unable to load your conversation." });
+              return;
+            }
+            history = (data ?? []).reverse().flatMap((row) =>
+              (row.role === "user" || row.role === "assistant") && typeof row.content === "string"
+                ? [{ role: row.role as HistoryTurn["role"], content: row.content.slice(0, MAX_MESSAGE_LENGTH) }]
+                : []);
+          }
+
+          const result = await streamReply({ message, maxTokens: quota.max_tokens, history }, signal,
+            (text) => send({ type: "delta", text }));
+          if (signal.aborted) return;
+
+          if (quota.tier === "pro") {
+            // Persist only a successfully completed generation, as one atomic
+            // multi-row insert. Interrupted partial text stays in the client's UI.
+            const now = Date.now();
+            const { error } = await supabase!.from("messages").insert([
+              { user_id: user!.id, session_id: sessionId, role: "user", content: message, tokens_used: 0, created_at: new Date(now - 1).toISOString() },
+              { user_id: user!.id, session_id: sessionId, role: "assistant", content: result.reply, tokens_used: result.tokensUsed, created_at: new Date(now).toISOString() },
+            ]);
+            if (error) {
+              send({ type: "error", error: "persistence_failed", message: "Unable to save your Pro conversation." });
+              return;
+            }
+          }
+          send({ type: "complete", state: "complete", latency_ms: result.latencyMs });
+        } catch {
+          // Never publish raw provider/DB errors, message content, or credentials.
+          // The single consumed quota is not refunded non-atomically or re-consumed.
+          if (!signal.aborted) {
+            send({ type: "error", error: "generation_failed", message: "NickBot could not finish the reply. Please try again." });
+          }
+        } finally {
+          // On downstream cancellation, the controller has already been closed.
+          // A request abort can also precede body cancellation.
+          try { controller.close(); } catch { /* closed by the consumer */ }
+        }
+      }
+
+      void run();
+    },
+    cancel() {
+      downstream.abort();
+    },
+  });
+
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "private, no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    },
+  });
 }

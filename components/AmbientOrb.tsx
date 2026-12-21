@@ -14,7 +14,7 @@ export function AmbientOrb({ state = "idle", tier = "free" }: AmbientOrbProps) {
         <div className="nb-orb-ring nb-orb-ring-inner" />
         <div className="nb-orb" />
       </div>
-      <div className="nb-core-status">
+      <div className="nb-core-status" data-state={state} role="status">
         <span className="nb-status-dot" aria-hidden="true" />
         <span>{state}</span>
       </div>
