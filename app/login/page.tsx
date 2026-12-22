@@ -1,5 +1,6 @@
 import { getSupabaseConfig } from "@/lib/supabase/config";
 import { LoginForm } from "@/components/LoginForm";
+import { MetallicWordsBackground } from "@/components/MetallicWordsBackground";
 
 export const dynamic = "force-dynamic";
 
@@ -18,6 +19,7 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
         </div>
       </header>
       <main className="nb-login-viewport">
+        <MetallicWordsBackground />
         <LoginForm configured={!!getSupabaseConfig()} callbackFailed={error === "callback"} />
       </main>
     </div>
