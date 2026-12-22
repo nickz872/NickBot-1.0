@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { consumeDailyQuota as checkAndConsumeQuota, getUserProfile } from "@/lib/backend/entitlements";
 import { assertProviderConfigured, streamReply, type HistoryTurn } from "@/lib/ai/provider";
+import { createAdminClient } from "@/lib/supabase/admin";
 
 import { encodeSSE } from "@/lib/streaming/sse";
 import type { ChatEvent, ChatQuota } from "@/lib/streaming/chat";
@@ -160,9 +161,16 @@ export async function POST(request: NextRequest) {
 
           if (quota.tier === "pro") {
             // Persist only a successfully completed generation, as one atomic
-            // multi-row insert. Interrupted partial text stays in the client's UI.
+            // multi-row insert through the trusted server client. Authenticated
+            // clients have read-only access to messages, so they cannot forge AI history.
+            // Interrupted partial text stays in the client's UI.
             const now = Date.now();
-            const { error } = await supabase!.from("messages").insert([
+            const admin = createAdminClient();
+            if (!admin) {
+              send({ type: "error", error: "persistence_unavailable", message: "Unable to save your Pro conversation." });
+              return;
+            }
+            const { error } = await admin.from("messages").insert([
               { user_id: user!.id, session_id: sessionId, role: "user", content: message, tokens_used: 0, created_at: new Date(now - 1).toISOString() },
               { user_id: user!.id, session_id: sessionId, role: "assistant", content: result.reply, tokens_used: result.tokensUsed, created_at: new Date(now).toISOString() },
             ]);
