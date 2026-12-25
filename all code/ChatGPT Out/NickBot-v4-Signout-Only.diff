@@ -1,0 +1,636 @@
+diff --git a/evidence/flow.cjs b/evidence/flow.cjs
+index 49ec670b5ee21fd786c8cab9ae06503cbc31eec3..3fcdba2d1967afe0e826a7cfa0205db9006e3ead 100644
+--- a/evidence/flow.cjs
++++ b/evidence/flow.cjs
+@@ -44,6 +44,12 @@ registerHooks({resolve(spec,ctx,next){
+ const {POST}=require(path.resolve('app/api/chat/route.ts'))
+ const sse=require(path.resolve('lib/streaming/sse.ts'))
+ global.fetch=async(url,init)=>{
++ if(url==='/auth/signout'){
++   assert.equal(init.method,'POST')
++   assert.equal(init.headers['X-NickBot-Action'],'signout')
++   await client.auth.signOut({scope:'local'})
++   return new Response(null,{status:204})
++ }
+  if(url==='/api/chat'){
+    s.requests++
+    const target=new URL('/api/chat',location.origin)
+@@ -56,7 +62,7 @@ global.fetch=async(url,init)=>{
+  return new Response(new ReadableStream({start(c){s.feed=(type,obj={})=>c.enqueue(sse.encodeSSE(type,{type,...obj}));s.close=()=>c.close()}}),{headers:{'content-type':'text/event-stream'}})
+ }
+ function jsx(type,props){return typeof type==='function'?type(props):{type,props}}
+-const hooks={useEffect(){},useRef(v){return slots[idx++]??={current:v}},useState(v){const i=idx++;if(!(i in slots))slots[i]=v;return [slots[i],x=>slots[i]=typeof x==='function'?x(slots[i]):x]}}
++const hooks={useSyncExternalStore:(_,read)=>read(),useEffect(){},useRef(v){return slots[idx++]??={current:v}},useState(v){const i=idx++;if(!(i in slots))slots[i]=v;return [slots[i],x=>slots[i]=typeof x==='function'?x(slots[i]):x]}}
+ const modules={'react':hooks,'react/jsx-runtime':{jsx,jsxs:jsx},'/jsx-runtime':{jsx,jsxs:jsx},
+  './types':require(path.resolve('components/types.ts')),
+  '@/lib/streaming/sse':sse,'@/lib/streaming/chat':require(path.resolve('lib/streaming/chat.ts')),
+diff --git a/v4-source/app/auth/signout/route.ts b/v4-source/app/auth/signout/route.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf614a09254d406667951d24d5e546a0b8256350
+--- /dev/null
++++ b/v4-source/app/auth/signout/route.ts
+@@ -0,0 +1,93 @@
++import { createServerClient } from "@supabase/ssr";
++import { NextResponse, type NextRequest } from "next/server";
++import { getSupabaseConfig } from "@/lib/supabase/config";
++import { getSupabaseAuthCookieOptions, isSecureCookieContext } from "@/lib/supabase/cookie-options";
++
++export const dynamic = "force-dynamic";
++
++const headers = { "Cache-Control": "private, no-store" };
++
++export async function POST(request: NextRequest) {
++  // POST only. Require the browser's origin and an explicit same-origin action.
++  if (request.headers.get("origin") !== request.nextUrl.origin ||
++      request.headers.get("x-nickbot-action") !== "signout") {
++    return NextResponse.json({ error: "forbidden" }, { status: 403, headers });
++  }
++
++  const failure = NextResponse.json({ error: "signout_unconfirmed" }, { status: 503, headers });
++  const config = getSupabaseConfig();
++  if (!config) return failure;
++
++  try {
++    const success = new NextResponse(null, { status: 204, headers });
++    const auth = new URL(config.url);
++    // Match the default storage key used by @supabase/supabase-js 2.120.1.
++    // Ignore other projects and PKCE verifier cookies. Include every SSR chunk.
++    const key = `sb-${auth.hostname.split(".")[0]}-auth-token`;
++    const jar = new Map(request.cookies.getAll().map(({ name, value }) => [name, value] as const));
++    const hasSessionCookie = () => Array.from(jar.keys()).some(name =>
++      name === key || (name.startsWith(key + ".") && /^\d+$/.test(name.slice(key.length + 1)))
++    );
++    // An earlier tab may already have cleared this browser's session.
++    // No credential arrived on this request. There is nothing to revoke here.
++    if (!hasSessionCookie()) return success;
++    let acknowledged = false;
++    let refreshRejected = false;
++
++    // This client exists for this request only. Local sign-out can remove
++    // storage BEFORE the Auth request completes. Stage deletions on success
++    // only, leaving the browser able to retry on a transport or server error.
++    const client = createServerClient(config.url, config.key, {
++      cookieOptions: getSupabaseAuthCookieOptions(isSecureCookieContext(request.headers, request.nextUrl.protocol)),
++      cookies: {
++        getAll: () => Array.from(jar, ([name, value]) => ({ name, value })),
++        setAll(changes) {
++          // A token refresh may rotate cookies before the logout attempt.
++          // Preserve that whole batch, including any obsolete chunk removals.
++          const rotation = changes.some(({ value }) => value !== "");
++          for (const { name, value, options } of changes) {
++            if (value) jar.set(name, value);
++            else jar.delete(name);
++            success.cookies.set(name, value, options);
++            if (rotation) failure.cookies.set(name, value, options);
++          }
++        },
++      },
++      global: {
++        // A no-session SDK no-op is not proof of server revocation.
++        async fetch(input, init) {
++          const url = new URL(input instanceof Request ? input.url : String(input));
++          if (url.origin !== auth.origin) throw new Error("Unexpected Auth origin");
++          const method = init?.method ?? (input instanceof Request ? input.method : "GET");
++          const logout = url.pathname.endsWith("/auth/v1/logout");
++          const refresh = url.pathname.endsWith("/auth/v1/token") &&
++            url.searchParams.get("grant_type") === "refresh_token";
++          if (method !== "POST" || !(refresh || (logout && url.searchParams.get("scope") === "local"))) {
++            throw new Error("Unexpected sign-out request");
++          }
++          const response = await fetch(input, { ...init, cache: "no-store", redirect: "error" });
++          if (refresh) refreshRejected = response.status === 400;
++          if (logout) {
++            // auth-js can suppress unrelated 401/403/404 errors. Only trust
++            // the precise missing-session response from this logout endpoint.
++            acknowledged = response.status === 204;
++            if (response.status === 403) {
++              const body = await response.clone().json().catch(() => null);
++              const code = typeof body?.code === "string" ? body.code : body?.error_code;
++              acknowledged = code === "session_not_found";
++            }
++          }
++          return response;
++        },
++      },
++    });
++    const { error } = await client.auth.signOut({ scope: "local" });
++    // An expired cookie may fail refresh before logout can run. Require the
++    // matching SDK error and staged deletion, never just an HTTP status.
++    const expiredAndGone = refreshRejected && error?.status === 400 && error.code === "refresh_token_not_found";
++    const ended = (!error && acknowledged) || expiredAndGone;
++    return ended && !hasSessionCookie() ? success : failure;
++  } catch {
++    return failure;
++  }
++}
+diff --git a/v4-source/components/InputDock.tsx b/v4-source/components/InputDock.tsx
+index df1e96053631d4b7591e9e353f1532cbbd819077..7bc8b1027dcc2984a2d5d37ec2751b475e2f6a1c 100644
+--- a/v4-source/components/InputDock.tsx
++++ b/v4-source/components/InputDock.tsx
+@@ -1,6 +1,12 @@
+-import { useState, type FormEvent } from "react";
++import { useState, useSyncExternalStore, type FormEvent } from "react";
+ import type { Tier } from "./types";
+ 
++// The server renders a disabled composer until React can track the draft.
++// No external subscription is needed for this one-time hydration transition.
++const subscribe = () => () => {};
++const clientReady = () => true;
++const serverReady = () => false;
++
+ interface InputDockProps {
+   tier: Tier;
+   inactive?: boolean;
+@@ -14,6 +20,7 @@ interface InputDockProps {
+ }
+ 
+ export function InputDock({ tier, inactive, dailyMessagesUsed, onSend, onStop, generating, saving, disabled, notice }: InputDockProps) {
++  const ready = useSyncExternalStore(subscribe, clientReady, serverReady);
+   const [draft, setDraft] = useState("");
+   const remaining = dailyMessagesUsed === null ? null : Math.max(0, Math.min(15, 15 - dailyMessagesUsed));
+   const quotaLabel = tier === "pro"
+@@ -26,7 +33,7 @@ export function InputDock({ tier, inactive, dailyMessagesUsed, onSend, onStop, g
+   function handleSubmit(event: FormEvent<HTMLFormElement>) {
+     event.preventDefault();
+     const message = draft.trim();
+-    if (!message || generating || saving || disabled) return;
++    if (!ready || !message || generating || saving || disabled) return;
+     if (onSend(message)) setDraft("");
+   }
+ 
+@@ -42,7 +49,7 @@ export function InputDock({ tier, inactive, dailyMessagesUsed, onSend, onStop, g
+             type="text"
+             autoComplete="off"
+             maxLength={4000}
+-            disabled={generating || saving || disabled}
++            disabled={!ready || generating || saving || disabled}
+             value={draft}
+             onChange={(event) => setDraft(event.target.value)}
+             placeholder="Message NickBot…"
+@@ -54,7 +61,7 @@ export function InputDock({ tier, inactive, dailyMessagesUsed, onSend, onStop, g
+             <button key="stop" type="button" className="nb-btn-metallic nb-send nb-stop" onClick={onStop}
+               aria-label="Stop generation">Stop <span aria-hidden="true">■</span></button>
+           ) : (
+-            <button key="send" type="submit" className="nb-btn-metallic nb-send" disabled={disabled || !draft.trim()}>
++            <button key="send" type="submit" className="nb-btn-metallic nb-send" disabled={!ready || disabled || !draft.trim()}>
+               Send <span aria-hidden="true">↑</span>
+             </button>
+           )}
+diff --git a/v4-source/components/NickBotShell.tsx b/v4-source/components/NickBotShell.tsx
+index 25d87a50c73f3fa438a5b8a8fa372e4e1da17438..0f7fcdbd1505c3c612738d0cc929b78db62a53d7 100644
+--- a/v4-source/components/NickBotShell.tsx
++++ b/v4-source/components/NickBotShell.tsx
+@@ -48,6 +48,7 @@ export function NickBotShell({ plan: initialPlan, dailyMessagesUsed: initialUsed
+   const [signingOut, setSigningOut] = useState(false);
+   const [orbState, setOrbState] = useState<OrbState>("idle");
+   const active = useRef<ActiveRequest | null>(null);
++  const logoutPending = useRef(false);
+   const settleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+   const version = useRef(0);
+   const nextId = useRef(3);
+@@ -123,7 +124,7 @@ export function NickBotShell({ plan: initialPlan, dailyMessagesUsed: initialUsed
+       ? "Generation stopped"
+       : "Generation stopped on this device. Save status unknown.");
+     settle(request, "stopped");
+-    reconcileQuota(request);
++    if (!logoutPending.current) reconcileQuota(request);
+   }
+ 
+   async function runRequest(request: ActiveRequest, message: string) {
+@@ -231,7 +232,7 @@ export function NickBotShell({ plan: initialPlan, dailyMessagesUsed: initialUsed
+   }
+ 
+   function sendMessage(message: string): boolean {
+-    if (active.current || signingOut || inactive) return false;
++    if (active.current || logoutPending.current || signingOut || inactive) return false;
+     if (settleTimer.current) clearTimeout(settleTimer.current);
+     const id = nextId.current++;
+     const request: ActiveRequest = {
+@@ -257,7 +258,8 @@ export function NickBotShell({ plan: initialPlan, dailyMessagesUsed: initialUsed
+   }
+ 
+   async function signOut() {
+-    if (signingOut) return;
++    if (logoutPending.current) return;
++    logoutPending.current = true;
+     const request = active.current;
+     if (request?.saving) {
+       request.controller.abort();
+@@ -272,14 +274,23 @@ export function NickBotShell({ plan: initialPlan, dailyMessagesUsed: initialUsed
+     setSigningOut(true);
+     setNotice(null);
+     try {
+-      const supabase = createClient();
+-      if (!supabase) { setNotice("Supabase is not configured."); return; }
+-      const { error } = await supabase.auth.signOut({ scope: "local" });
+-      if (error) { setNotice("Sign-out failed. Please try again."); return; }
++      const response = await fetch("/auth/signout", {
++        method: "POST",
++        credentials: "same-origin",
++        headers: { "X-NickBot-Action": "signout" },
++        cache: "no-store",
++        redirect: "error",
++        signal: AbortSignal.timeout(15000),
++      });
++      if (response.status !== 204) throw new Error("Unconfirmed sign-out");
+       window.location.replace("/login");
+     } catch {
+-      setNotice("Sign-out failed. Please try again.");
+-    } finally {
++      setNotice("Sign-out could not be confirmed. Your session may still be active. Please try again.");
++      // Reconcile only if sign-out failed. Avoid racing Auth during logout.
++      if (request && !request.quotaTier) {
++        reconcileQuota({ ...request, version: version.current });
++      }
++      logoutPending.current = false;
+       setSigningOut(false);
+     }
+   }
+diff --git a/v4-source/tests/m5-signout.test.mjs b/v4-source/tests/m5-signout.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fa4194b296ae1459f15daf7fe4acd61d7351cf6
+--- /dev/null
++++ b/v4-source/tests/m5-signout.test.mjs
+@@ -0,0 +1,219 @@
++// Run with Node 24. This exercises the real route with a simulated Supabase SSR
++// cookie adapter, Next response and local-first sign-out. No network or live data.
++import {registerHooks} from 'node:module'
++import {test,beforeEach} from 'node:test'
++import assert from 'node:assert/strict'
++
++const origin='https://fixture.invalid'
++const authOrigin='https://local.invalid'
++const key='sb-local-auth-token'
++const local='/auth/v1/logout?scope=local'
++const refresh='/auth/v1/token?grant_type=refresh_token'
++let s
++class Reply extends Response {
++  cookies = new Map()
++  static json(value,init) {return new Reply(JSON.stringify(value),init)}
++}
++beforeEach(()=>{
++  s={browser:new Map([[key,'fixture-only'],['unrelated','keep']]),calls:0,created:0,session:true}
++  process.env.NEXT_PUBLIC_SUPABASE_URL=authOrigin
++  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY='local-fixture'
++})
++globalThis.fetch=async (input,init)=>{
++  assert.equal(String(input),authOrigin+(s.refresh ? refresh : local))
++  assert.equal(init.method,'POST')
++  assert.equal(init.redirect,'error')
++  assert.equal(init.cache,'no-store')
++  s.calls++
++  if (s.fail==='network') throw Error('simulated outage')
++  if (s.fail==='lost') {s.session=false;throw Error('lost response')}
++  if (s.fail) return new Response(s.body??'sensitive details',{status:s.fail})
++  s.session=false
++  return new Response(null,{status:204})
++}
++globalThis.routeFixture={NextResponse:Reply,createServerClient(url,publicKey,options){
++  s.created++
++  assert.equal(url,authOrigin)
++  assert.equal(publicKey,'local-fixture')
++  const {cookies,global}=options
++  const change=(name,value)=>({name,value,options:{path:'/',maxAge:value?86400:0}})
++  return {auth:{async signOut({scope}){
++    s.scope=scope
++    const existing=cookies.getAll().filter(c=>c.name.startsWith(key))
++    if(!existing.length||s.skipAuth)return {error:null} // SDK can report success without a network call.
++    if(s.rotate)cookies.setAll([change(key,'rotated-fixture')])
++    const remove=()=>cookies.setAll(existing.slice(0,s.partial?1:existing.length).map(c=>change(c.name,'')))
++    if(!s.skipDeletion&&!s.refresh)remove()
++    const res=await global.fetch(url+(s.url||(s.refresh?refresh:local)),{method:'POST'})
++    const body=await res.json().catch(()=>null) // The adapter must leave the SDK's body readable.
++    s.sdkBody=body
++    if(!s.skipDeletion&&s.refresh)remove()
++    const error=Object.assign(new Error('private failure'),{code:body?.error_code??body?.code,status:res.status})
++    return {error:res.ok||s.noSdkError?null:error}
++  }}}
++}}
++registerHooks({resolve(name,ctx,next){
++  if (['next/server','@supabase/ssr'].includes(name))return {shortCircuit:true,url:'data:text/javascript,export const {NextResponse,createServerClient}=globalThis.routeFixture'}
++  if(name.startsWith('@/lib/'))return next(new URL('../'+name.slice(2)+'.ts',import.meta.url).href,ctx)
++  return next(name,ctx)
++}})
++const {POST}=await import('../app/auth/signout/route.ts')
++async function send(from=origin,action='signout'){
++  const headers=new Headers()
++  if(from)headers.set('Origin',from)
++  if(action)headers.set('X-NickBot-Action',action)
++  const res=await POST({headers,nextUrl:new URL('/auth/signout',origin),
++    cookies:{getAll:()=>Array.from(s.browser,([name,value])=>({name,value}))}})
++  for(const [name,value] of res.cookies) {
++    if(value)s.browser.set(name,value)
++    else s.browser.delete(name)
++  }
++  assert.equal(s.browser.get('unrelated'),'keep')
++  assert.match(res.headers.get('cache-control'),/no-store/)
++  assert.doesNotMatch(await res.text(),/sensitive|fixture|private failure/)
++  return res.status
++}
++test('successful logout only clears the current session, including chunked cookies',async()=>{
++  s.browser.delete(key)
++  s.browser.set(key+'.0','first')
++  s.browser.set(key+'.1','second')
++  assert.equal(await send(),204)
++  assert.equal(s.scope,'local')
++  assert.equal(s.calls,1)
++  assert.equal(s.session,false)
++  assert.equal(s.browser.size,1)
++})
++for (const reason of [500,'network',403]) {
++  test('failed Auth logout preserves session cookies and retry reaches Auth again ('+reason+')',async()=>{
++    s.fail=reason
++    s.noSdkError=reason===403
++    assert.equal(await send(),503)
++    assert.equal(s.browser.get(key),'fixture-only')
++    assert.equal(s.calls,1)
++    assert.equal(s.session,true)
++    s.fail=null
++    assert.equal(await send(),204)
++    assert.equal(s.calls,2)
++    assert.equal(s.session,false)
++    assert.equal(s.browser.has(key),false)
++  })
++}
++test('freshly rotated cookie is kept if the subsequent revoke fails',async()=>{
++  s.rotate=true
++  s.fail=500
++  assert.equal(await send(),503)
++  assert.equal(s.browser.get(key),'rotated-fixture')
++  s.rotate=false
++  s.fail=null
++  assert.equal(await send(),204)
++  assert.equal(s.browser.has(key),false)
++})
++test('a lost response is unconfirmed even when the simulated server committed',async()=>{
++  s.fail='lost'
++  assert.equal(await send(),503)
++  assert.equal(s.session,false)
++  assert.equal(s.browser.has(key),true)
++})
++test('second tab after sign-out has no session cookie and makes no second Auth call',async()=>{
++  s.browser.set('sb-other-auth-token','another-project')
++  assert.equal(await send(),204)
++  assert.equal(await send(),204)
++  assert.equal(s.calls,1)
++  assert.equal(s.session,false)
++  assert.equal(s.browser.get('sb-other-auth-token'),'another-project')
++})
++test('a cookie present with no SDK action or missing deletion is not success',async()=>{
++  s.skipAuth=true
++  assert.equal(await send(),503)
++  assert.equal(s.calls,0)
++  s.skipAuth=false
++  s.skipDeletion=true
++  assert.equal(await send(),503)
++  assert.equal(s.calls,1)
++  assert.equal(s.browser.get(key),'fixture-only')
++})
++test('a lost logout receipt is retryable and a precise missing-session response ends the retry',async()=>{
++  s.fail='lost'
++  assert.equal(await send(),503)
++  assert.equal(s.session,false)
++  assert.equal(s.browser.get(key),'fixture-only')
++  s.fail=403
++  s.noSdkError=true // auth-js swallows several 403s, so inspect the upstream code.
++  s.body=JSON.stringify({code:'session_not_found',message:'sensitive details'})
++  assert.equal(await send(),204)
++  assert.equal(s.sdkBody.code,'session_not_found')
++  assert.equal(s.calls,2)
++  assert.equal(s.browser.has(key),false)
++})
++test('a second simultaneous logout can receive a legacy missing-session code',async()=>{
++  s.session=false
++  s.fail=403
++  s.noSdkError=true
++  s.body=JSON.stringify({code:403,error_code:'session_not_found'})
++  assert.equal(await send(),204)
++  assert.equal(s.browser.has(key),false)
++})
++test('expired and already revoked refresh session clears stale chunks',async()=>{
++  s.session=false
++  s.browser.delete(key)
++  s.browser.set(key+'.0','first')
++  s.browser.set(key+'.1','second')
++  s.refresh=true
++  s.fail=400
++  s.body=JSON.stringify({code:'refresh_token_not_found'})
++  assert.equal(await send(),204)
++  assert.equal(s.sdkBody.code,'refresh_token_not_found')
++  assert.equal(s.calls,1)
++  assert.equal(s.browser.size,1)
++})
++test('rotated session plus lost response can recover on a later refresh',async()=>{
++  s.rotate=true; s.fail='lost'
++  assert.equal(await send(),503)
++  assert.equal(s.browser.get(key),'rotated-fixture')
++  s.rotate=false; s.refresh=true; s.fail=400
++  s.body=JSON.stringify({error_code:'refresh_token_not_found'})
++  assert.equal(await send(),204)
++  assert.equal(s.browser.has(key),false)
++})
++test('deleting one chunk is insufficient even with a server receipt',async()=>{
++  s.browser.delete(key)
++  s.browser.set(key+'.0','first')
++  s.browser.set(key+'.1','second')
++  s.partial=true
++  assert.equal(await send(),503)
++  assert.equal(s.browser.get(key+'.0'),'first')
++  assert.equal(s.browser.get(key+'.1'),'second')
++})
++for(const [refreshing,status,code] of [
++  [false,403,'bad_jwt'],[false,403,'user_banned'],[false,401,'session_not_found'],
++  [false,404,'session_not_found'],[false,500,'session_not_found'],
++  [false,403,'refresh_token_not_found'],[true,400,'refresh_token_already_used'],
++  [true,400,'session_not_found'],[true,500,'refresh_token_not_found'],
++]) {
++  test('unconfirmed '+(refreshing?'refresh':'logout')+' preserves cookies: '+status+' '+code,async()=>{
++    s.refresh=refreshing
++    s.fail=status
++    s.noSdkError=!refreshing
++    s.body=JSON.stringify({code,message:'session_not_found'})
++    assert.equal(await send(),503)
++    assert.equal(s.browser.get(key),'fixture-only')
++  })
++}
++test('reject missing or foreign origins and requests without action header',async()=>{
++  for(const [from,action] of [[null,'signout'],['https://other.invalid','signout'],[origin,null]]){
++    assert.equal(await send(from,action),403)
++  }
++  assert.equal(s.created,0)
++  assert.equal(s.calls,0)
++})
++test('global or unspecified logout scope fails before dispatch',async()=>{
++  for(s.url of ['/auth/v1/logout?scope=global','/auth/v1/logout'])assert.equal(await send(),503)
++  assert.equal(s.calls,0)
++  assert.equal(s.browser.has(key),true)
++})
++test('missing configuration fails closed',async()=>{
++  delete process.env.NEXT_PUBLIC_SUPABASE_URL
++  assert.equal(await send(),503)
++  assert.equal(s.created,0)
++  assert.equal(s.browser.has(key),true)
++})
+diff --git a/v4-source/tests/m5-stop-timing.test.cjs b/v4-source/tests/m5-stop-timing.test.cjs
+index ccc5a4a63bec3387a9052edda60b63ccbd15a593..62a0910b26e25e7edfd4452e32ad22ba8fb3f626 100644
+--- a/v4-source/tests/m5-stop-timing.test.cjs
++++ b/v4-source/tests/m5-stop-timing.test.cjs
+@@ -23,7 +23,7 @@ beforeEach(() => {
+ const client = {
+   auth: {
+     async getUser() { return {data:{user:{id:'test-owner'}}} },
+-    async signOut() { return {} }
++    async signOut() { throw Error('Browser must not call SDK logout') }
+   },
+   from(table) {
+     return {
+@@ -73,8 +73,24 @@ registerHooks({ resolve(spec, ctx, next) {
+ const {POST} = require(path.resolve('app/api/chat/route.ts'))
+ const sse = require(path.resolve('lib/streaming/sse.ts'))
+ global.fetch = async (url,init) => {
++  if (url === '/auth/signout') {
++    assert.equal(init.method,'POST')
++    assert.equal(init.credentials,'same-origin')
++    assert.equal(init.headers['X-NickBot-Action'],'signout')
++    assert.equal(init.redirect,'error')
++    state.logoutCalls = (state.logoutCalls || 0) + 1
++    if (state.logoutGate) await state.logoutGate.promise
++    if (state.logoutError === 'network') throw Error('private network detail')
++    return new Response(null,{status:state.logoutError || 204})
++  }
+   if (url === '/api/chat') {
+     state.posts++
++    if (state.holdHeaders) {
++      return new Promise((_,reject) => init.signal.addEventListener('abort',()=>{
++        state.abortedEarly=true
++        reject(new Error('request stopped'))
++      },{once:true}))
++    }
+     const target = new URL(url,origin)
+     const request = new Request(target,{...init,headers:{...init.headers,origin}})
+     const response = await POST(Object.assign(request,{nextUrl:target}))
+@@ -105,6 +121,7 @@ global.fetch = async (url,init) => {
+ function jsx(type,props) { return typeof type === 'function' ? type(props) : {type,props} }
+ const imports = {
+   react: {
++    useSyncExternalStore:(_,read)=>read(),
+     useEffect() {},
+     useRef(value) { return slots[index++] ??= {current:value} },
+     useState(value) {
+@@ -137,6 +154,7 @@ function render() {
+     submit:find((p,t)=>t==='form').onSubmit, input:find((p,t)=>t==='input'),
+     stop:find(p=>p['aria-label']==='Stop generation')?.onClick,
+     signOut:find(p=>p.className==='nb-sign-out').onClick,
++    signingOut:find(p=>p.className==='nb-sign-out').disabled,
+     saving:find((p,t)=>t==='button' && p.children==='Saving…'),
+     busy:find(p=>p.role==='log')['aria-busy'],
+     orb:find(p=>p.className==='nb-orb-stage')['data-state'],
+@@ -318,3 +336,67 @@ test('sign-out detaches a pending save without claiming cancellation', async ()
+   assert.match(render().text,/Save status unknown/)
+   counts(1,1,pair)
+ })
++
++for (const failure of [503, 'network', 200]) {
++  test('unconfirmed logout stays visible and retry sends a second POST ('+failure+')',async()=>{
++    state.logoutError=failure
++    await render().signOut()
++    assert.equal(state.location,undefined)
++    assert.equal(state.logoutCalls,1)
++    assert.match(render().text,/Sign-out could not be confirmed. Your session may still be active/)
++    assert.doesNotMatch(render().text,/private network detail/)
++    assert.equal(render().signingOut,false)
++    state.logoutError=null
++    await render().signOut()
++    assert.equal(state.logoutCalls,2)
++    assert.equal(state.location,'/login')
++    counts(0,0,[])
++  })
++}
++test('rapid repeat tap cannot duplicate logout or start a new message',async()=>{
++  state.logoutGate=Promise.withResolvers()
++  const button=render().signOut
++  const pending=button()
++  await button()
++  assert.equal(render().signingOut,true)
++  submit()
++  assert.equal(state.logoutCalls,1)
++  counts(0,0,[])
++  state.logoutGate.resolve()
++  await pending
++  assert.equal(state.location,'/login')
++})
++test('failed logout during saving allows retry without cancelling a dispatched pair',async()=>{
++  state.logoutError=503
++  await pending()
++  await render().signOut()
++  assert.equal(state.location,undefined)
++  assert.match(render().text,/Save status unknown/)
++  assert.match(render().text,/Your session may still be active/)
++  state.insertGate.resolve()
++  await tick()
++  counts(1,1,pair)
++  state.logoutError=null
++  await render().signOut()
++  assert.equal(state.location,'/login')
++  assert.equal(state.logoutCalls,2)
++  counts(1,1,pair)
++})
++test('failed pre-quota sign-out reconciles Free allowance without replaying chat', async()=>{
++  state.tier='free'
++  state.holdHeaders=true
++  state.logoutError=503
++  submit()
++  state.charges=1 // simulate acceptance before the pending connection delivers quota
++  await render().signOut()
++  await tick()
++  assert.equal(state.abortedEarly,true)
++  assert.equal(state.posts,1)
++  assert.match(render().text,/14 \/ 15/)
++  assert.match(render().text,/Your session may still be active/)
++  state.logoutError=null
++  await render().signOut()
++  assert.equal(state.location,'/login')
++  assert.equal(state.logoutCalls,2)
++  assert.equal(state.posts,1)
++})
+diff --git a/v4-source/tests/m5-ui.test.cjs b/v4-source/tests/m5-ui.test.cjs
+index d8399ec575a693e946d1c1da104a24dfb4f0bb9e..ed06cf6ba1553970efff848209aa50c95077285f 100644
+--- a/v4-source/tests/m5-ui.test.cjs
++++ b/v4-source/tests/m5-ui.test.cjs
+@@ -10,12 +10,13 @@ const css = '.sr-only{position:absolute;width:1px;height:1px;overflow:hidden}' +
+ 
+ // Evaluate the actual TSX with a tiny JSX fixture. No React hydration or Supabase client.
+ let draft = ''
++let hydrating = false
+ function jsx(type,props) {
+   if (typeof type === 'function') return type(props)
+   return {type,props}
+ }
+ const modules = {
+-  react:{useState:v=>[v===''?draft:v,()=>{}],useRef:()=>({current:null})},
++  react:{useSyncExternalStore:(_,client,server)=>hydrating?server():client(),useState:v=>[v===''?draft:v,()=>{}],useRef:()=>({current:null})},
+   'react/jsx-runtime':{jsx,jsxs:jsx},
+   '/jsx-runtime':{jsx,jsxs:jsx},
+   'next/navigation':{redirect:target=>{throw Error(target)}},
+@@ -189,3 +190,21 @@ test('inactive Pro on page load, quota reconciliation and mid-request denial', a
+     }
+   }
+ })
++
++test('the server-rendered composer cannot accept a draft before hydration', t=>{
++  t.after(()=>{draft='';hydrating=false})
++  draft='preserved'
++  hydrating=true
++  let calls=0
++  const elements=()=>nodes(InputDock({tier:'free',generating:false,disabled:false,onSend:()=>{calls++;return true}}))
++  const props=type=>elements().find(n=>n.type===type).props
++  assert.equal(props('input').disabled,true)
++  assert.equal(props('button').disabled,true)
++  props('form').onSubmit({preventDefault(){}})
++  assert.equal(calls,0)
++  hydrating=false
++  assert.equal(props('input').disabled,false)
++  assert.equal(props('button').disabled,false)
++  props('form').onSubmit({preventDefault(){}})
++  assert.equal(calls,1)
++})
